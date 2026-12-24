@@ -22,10 +22,16 @@ public class Config : BasePluginConfig
     /// 强制切换会带来一次很短的模型闪动（默认 3 秒后执行，通常在准备时间内），
     /// 不想看到闪动可设为 false。
     /// </summary>
-    public bool ForceModelRefresh { get; set; } = true;
+    public bool ForceModelRefresh { get; set; } = false;
 
-    /// <summary>强制刷新的延迟秒数（等客户端挂载完 addon / 进服稳定）。</summary>
-    public float ForceRefreshDelay { get; set; } = 3.0f;
+    /// <summary>强制刷新延迟秒数；实际至少 5 秒，留出出生补应用完成时间。</summary>
+    public float ForceRefreshDelay { get; set; } = 8.0f;
+
+    /// <summary>旧版配置兼容字段，已停用。</summary>
+    public bool SyncNativeHudWeapon { get; set; } = false;
+
+    /// <summary>旧版配置兼容字段，已停用。</summary>
+    public bool RecreateNativeHudKnife { get; set; } = false;
 
     public Config_Menu Menu { get; set; } = new();
 

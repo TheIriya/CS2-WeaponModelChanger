@@ -16,6 +16,15 @@ public static class Utils
         if (Instance.DebugEnabled) Instance.Logger.LogInformation(message);
     }
 
+    /// <summary>统一配置里的基准武器名。所有刀在实体层都使用 weapon_knife。</summary>
+    public static string NormalizeWeaponBase(string? weaponBase)
+    {
+        var value = (weaponBase ?? string.Empty).Trim();
+        return value.Contains("knife", StringComparison.OrdinalIgnoreCase)
+            ? "weapon_knife"
+            : value;
+    }
+
     /// <summary>把 "weapon_ak47:weapon_skin_001" 拆成 (weapon_ak47, weapon_skin_001)。</summary>
     public static (string WeaponBase, string Subclass)? ParseSpec(string? spec)
     {
@@ -24,7 +33,7 @@ public static class Utils
         var index = spec.IndexOf(':');
         if (index <= 0 || index >= spec.Length - 1) return null;
 
-        var weaponBase = spec[..index].Trim();
+        var weaponBase = NormalizeWeaponBase(spec[..index]);
         var subclass = spec[(index + 1)..].Trim();
         if (weaponBase.Length == 0 || subclass.Length == 0) return null;
 

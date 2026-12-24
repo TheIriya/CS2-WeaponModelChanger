@@ -6,7 +6,7 @@ using Microsoft.Extensions.Logging;
 public partial class Plugin : BasePlugin, IPluginConfig<Config>
 {
     public override string ModuleName => "WeaponModelChanger";
-    public override string ModuleVersion => "2.0.4";
+    public override string ModuleVersion => "2.1.6";
     public override string ModuleAuthor => "56dz";
 
     public static Plugin Instance { get; set; } = new();
@@ -22,37 +22,43 @@ public partial class Plugin : BasePlugin, IPluginConfig<Config>
 
         try
         {
-            // 1) 数据库：绝对路径 + 旧库自动迁移（绝不依赖进程 cwd）
+            // 数据库失败不能阻止事件和命令注册，否则 !cw 也会一起失效。
             Database.Initialize();
-
-            // 2) 事件与命令
-            Events.Register();
-            Commands.Register();
-
-            // 3) 热重载：把已经在线的玩家补一遍
-            if (hotReload)
-            {
-                Server.NextWorldUpdate(() =>
-                {
-                    try
-                    {
-                        foreach (var player in Utilities.GetPlayers())
-                        {
-                            if (!Players.IsHuman(player)) continue;
-                            Database.LoadPlayerSkins(player.SteamID);
-                            Weapons.ScheduleApply(player, 0.5f);
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        Logger.LogError($"[Load] 热重载恢复异常 {ex.GetType().Name}: {ex.Message}");
-                    }
-                });
-            }
         }
         catch (Exception ex)
         {
-            Logger.LogError($"[Load] 初始化异常 {ex.GetType().Name}: {ex.Message}");
+            Logger.LogError($"[Load] 数据库初始化异常 {ex.GetType().Name}: {ex.Message}");
+        }
+
+        try
+        {
+            Events.Register();
+            Commands.Register();
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError($"[Load] 事件/命令注册异常 {ex.GetType().Name}: {ex.Message}");
+        }
+
+        // 热重载：把已经在线的玩家补一遍
+        if (hotReload)
+        {
+            Server.NextWorldUpdate(() =>
+            {
+                try
+                {
+                    foreach (var player in Utilities.GetPlayers())
+                    {
+                        if (!Players.IsHuman(player)) continue;
+                        Database.LoadPlayerSkins(player.SteamID);
+                        Weapons.ScheduleApply(player, 0.5f);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Logger.LogError($"[Load] 热重载恢复异常 {ex.GetType().Name}: {ex.Message}");
+                }
+            });
         }
 
         Logger.LogInformation($"[Load] v{ModuleVersion} hotReload={hotReload} Debug={Config.Debug} " +
@@ -61,6 +67,9 @@ public partial class Plugin : BasePlugin, IPluginConfig<Config>
                               $"弹匣刷新={Utils.RefillClips.Count} " +
                               $"强制刷新={Config.ForceModelRefresh}({Config.ForceRefreshDelay}s) " +
                               $"资源模型={SkinModelPaths.ModelPathCount} 数据库={Database.DbPath}");
+
+        if (Config.SyncNativeHudWeapon || Config.RecreateNativeHudKnife)
+            Logger.LogInformation("[Load] 旧版原生 HUD 实验选项已停用，仅应用武器模型子类。");
     }
 
     public override void Unload(bool hotReload)

@@ -7,8 +7,7 @@ using CounterStrikeSharp.API.Core;
 /// 防崩设计要点（对应 1.x 的崩溃嫌疑点）：
 /// 1) **不使用** Utilities.GetPlayerFromIndex(未校验索引)；
 /// 2) **不使用** `!.` 强制解引用，所有句柄先判空 + IsValid；
-/// 3) **不读取** AttributeManager.Item.ItemDefinitionIndex（原生 econ item view 读取，
-///    在 OnEntityCreated 时机可能未就绪）；
+/// 3) 保留武器实体和原生物品定义，只应用模型子类；
 /// 4) 唯一的原生调用 AcceptInput("ChangeSubclass") 全程 try/catch；
 /// 5) 绝不订阅 OnEntityCreated 去"见到 weapon_* 就动手"，只在玩家**实际持有**武器时应用；
 /// 6) 应用后读取 SubclassID 校验是否真的生效，失败只记日志、绝不抛出。
@@ -25,6 +24,11 @@ public static class Weapons
     /// 所以现在连**应用后读到的 token** 一起存，跳过前必须回读实体当前 token 比对。
     /// </summary>
     private static readonly Dictionary<string, AppliedEntry> Applied = new(StringComparer.Ordinal);
+    private static readonly HashSet<string> PendingApplies = new(StringComparer.Ordinal);
+    private static readonly Dictionary<nint, float> DroppedWeaponHandles = new();
+    private static readonly Dictionary<ulong, long> DeferredInitialKnifeApplies = new();
+    private static readonly HashSet<ulong> InitialKnifeDelayScheduled = new();
+    private static long _initialKnifeApplyGeneration;
 
     /// <summary>一条已应用记录：子类名 + 应用成功后从实体读到的 subclassToken（读不到为 null）。</summary>
     private readonly record struct AppliedEntry(string Subclass, long? Token);
@@ -32,20 +36,23 @@ public static class Weapons
     private static string Key(ulong steamId, nint handle) => $"{steamId}:{handle}";
 
     /// <summary>
-    /// 每个连接已经强制刷新过的"轮次"计数（steamId -> 次数），断开/换图时清空。
-    /// 用计数而不是布尔锁：客户端挂载 addon 的时机不确定，多次出生各刷一次能明显提高
-    /// 命中率；超过 MaxRefreshPerConnect 次就停手，避免反复制造模型闪动。
+    /// 每个玩家在当前连接/地图周期已经强制刷新过的次数（steamId -> 次数）。
+    /// 只在找到可刷新的武器后计数，避免空背包时提前消耗刷新机会。
     /// </summary>
     private static readonly Dictionary<ulong, int> RefreshRounds = new();
 
-    /// <summary>每次连接最多强制刷新几轮。</summary>
-    private const int MaxRefreshPerConnect = 3;
+    /// <summary>每次连接最多强制刷新一次。</summary>
+    private const int MaxRefreshPerConnect = 1;
 
     public static void ClearState()
     {
         try
         {
             Applied.Clear();
+            PendingApplies.Clear();
+            DroppedWeaponHandles.Clear();
+            DeferredInitialKnifeApplies.Clear();
+            InitialKnifeDelayScheduled.Clear();
             RefreshRounds.Clear();
         }
         catch
@@ -59,14 +66,115 @@ public static class Weapons
         try
         {
             RefreshRounds.Remove(steamId);
+            DeferredInitialKnifeApplies.Remove(steamId);
+            InitialKnifeDelayScheduled.Remove(steamId);
 
             var prefix = $"{steamId}:";
             foreach (var key in Applied.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).ToList())
                 Applied.Remove(key);
+            foreach (var key in PendingApplies.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).ToList())
+                PendingApplies.Remove(key);
         }
         catch
         {
             // ignored
+        }
+    }
+
+    public static void MarkActiveWeaponDropped(CCSPlayerController? player)
+    {
+        try
+        {
+            var weapon = Players.GetActiveWeapon(player);
+            if (weapon != null && weapon.IsValid)
+                DroppedWeaponHandles[weapon.Handle] = weapon.CreateTime;
+        }
+        catch (Exception ex)
+        {
+            Utils.LogError($"[Weapons] 标记丢弃武器失败 {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    public static bool IsDroppedWeapon(CBasePlayerWeapon? weapon)
+    {
+        try
+        {
+            if (weapon == null || !weapon.IsValid) return false;
+
+            if (!DroppedWeaponHandles.TryGetValue(weapon.Handle, out var droppedCreateTime))
+                return false;
+
+            // 实体句柄可能在后续回合被复用。只有同一个实体的创建时间仍一致时，
+            // 才把它视为“别人丢出的武器”，避免新武器被永久跳过换皮。
+            var currentCreateTime = weapon.CreateTime;
+            if (droppedCreateTime == 0 || currentCreateTime == 0 ||
+                Math.Abs(droppedCreateTime - currentCreateTime) < 0.001f)
+                return true;
+
+            DroppedWeaponHandles.Remove(weapon.Handle);
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 本次地图首次出生时让刀的第一次子类切换等玩家模型初始化完成后再执行。
+    /// 部分客户端会先更新刀的动画，但继续显示原版第一人称模型。
+    /// </summary>
+    public static void DeferInitialKnifeApply(CCSPlayerController? player, float delay)
+    {
+        try
+        {
+            if (!Players.IsHuman(player)) return;
+
+            var steamId = player!.SteamID;
+            if (!InitialKnifeDelayScheduled.Add(steamId)) return;
+
+            var generation = ++_initialKnifeApplyGeneration;
+            DeferredInitialKnifeApplies[steamId] = generation;
+            Utils.Debug($"[Weapons] 玩家 {player.PlayerName} 首次出生，延后 {delay:F1} 秒应用刀皮肤");
+
+            try
+            {
+                Plugin.Instance.AddTimer(delay, () =>
+                {
+                    try
+                    {
+                        if (!DeferredInitialKnifeApplies.TryGetValue(steamId, out var currentGeneration) ||
+                            currentGeneration != generation)
+                            return;
+
+                        DeferredInitialKnifeApplies.Remove(steamId);
+
+                        var target = Players.FromSteamId(steamId);
+                        if (target == null)
+                        {
+                            InitialKnifeDelayScheduled.Remove(steamId);
+                            return;
+                        }
+
+                        ApplyAllWeapons(target);
+                        Utils.Debug($"[Weapons] 玩家 {target.PlayerName} 本地图首次出生的刀皮肤复核完成");
+                    }
+                    catch (Exception ex)
+                    {
+                        Utils.LogError($"[Weapons] 首次刀皮肤复核异常 {ex.GetType().Name}: {ex.Message}");
+                    }
+                });
+            }
+            catch
+            {
+                DeferredInitialKnifeApplies.Remove(steamId);
+                InitialKnifeDelayScheduled.Remove(steamId);
+                throw;
+            }
+        }
+        catch (Exception ex)
+        {
+            Utils.LogError($"[Weapons] 延后首次刀皮肤异常 {ex.GetType().Name}: {ex.Message}");
         }
     }
 
@@ -79,7 +187,7 @@ public static class Weapons
     /// 客户端就再也不会重新解析模型 —— 现象就是"重进后皮肤/匕首模型没加载，
     /// 死后下一回合（实体真正重建）才全部正常"。
     ///
-    /// 做法：对该玩家当前持有、且我们已应用过皮肤子类的武器，
+    /// 做法：只对该玩家当前手持、且需要皮肤子类的武器，
     /// **先切回原版子类、稍后（0.25s）再切回皮肤子类**，制造两次真实的子类变更事件，
     /// 让已经挂载好 addon 的客户端重新解析模型。全程 try/catch + 有效性校验。
     /// </summary>
@@ -99,18 +207,24 @@ public static class Weapons
                 Utils.Debug($"[Refresh] 玩家 {controller.PlayerName} 本次连接已强制刷新 {rounds} 轮，跳过");
                 return;
             }
-            RefreshRounds[steamId] = rounds + 1;
-
             Database.LoadPlayerSkins(steamId);
             Database.PlayerSkinCache.TryGetValue(steamId, out var skins);
 
             var queued = 0;
 
-            foreach (var weapon in Players.GetWeapons(controller))
+            var activeWeapon = Players.GetActiveWeapon(controller);
+            if (activeWeapon == null)
+            {
+                Utils.Debug($"[Refresh] 玩家 {controller.PlayerName} 当前没有有效手持武器，稍后可重试");
+                return;
+            }
+
+            foreach (var weapon in new[] { activeWeapon })
             {
                 try
                 {
                     if (weapon == null || !weapon.IsValid) continue;
+                    if (IsDroppedWeapon(weapon)) continue;
 
                     var weaponBase = GetWeaponBaseName(weapon);
                     if (weaponBase == null) continue;
@@ -196,8 +310,11 @@ public static class Weapons
             }
 
             if (queued > 0)
+            {
+                RefreshRounds[steamId] = rounds + 1;
                 Utils.Log($"[Refresh] 玩家 {controller.PlayerName} 已排队强制刷新 {queued} 把武器的子类" +
-                          $"（第 {RefreshRounds[steamId]}/{MaxRefreshPerConnect} 轮，修复重进后模型不加载）");
+                          $"（第 {RefreshRounds[steamId]}/{MaxRefreshPerConnect} 次，修复重进后模型不加载）");
+            }
         }
         catch (Exception ex)
         {
@@ -259,8 +376,15 @@ public static class Weapons
             {
                 try
                 {
+                    if (IsDroppedWeapon(weapon)) continue;
                     var weaponBase = GetWeaponBaseName(weapon);
                     if (weaponBase == null) continue;
+
+                    if (weaponBase == "weapon_knife" && DeferredInitialKnifeApplies.ContainsKey(steamId))
+                    {
+                        Utils.Debug($"[ApplyAllWeapons] 延后首次应用玩家 {controller.PlayerName} 的刀皮肤");
+                        continue;
+                    }
 
                     if (skins != null && skins.TryGetValue(weaponBase, out var subclass) && !string.IsNullOrWhiteSpace(subclass))
                     {
@@ -294,8 +418,15 @@ public static class Weapons
             if (string.IsNullOrWhiteSpace(weaponBase) || string.IsNullOrWhiteSpace(subclass)) return false;
 
             var steamId = player!.SteamID;
+            if (weaponBase == "weapon_knife" && DeferredInitialKnifeApplies.ContainsKey(steamId))
+            {
+                Utils.Debug($"[Menu] 刀皮肤已保存，首次进服等待结束后应用");
+                return false;
+            }
+
             foreach (var weapon in Players.GetWeapons(player))
             {
+                if (IsDroppedWeapon(weapon)) continue;
                 if (GetWeaponBaseName(weapon) != weaponBase) continue;
 
                 return ApplySubclass(weapon, steamId, weaponBase, subclass, "Menu");
@@ -322,10 +453,14 @@ public static class Weapons
             if (!Players.IsHuman(player)) return;
 
             var steamId = player!.SteamID;
+            if (weaponBase == "weapon_knife" && DeferredInitialKnifeApplies.ContainsKey(steamId))
+                return;
+
             var target = Utils.GetDefaultSubclass(weaponBase) ?? weaponBase;
 
             foreach (var weapon in Players.GetWeapons(player))
             {
+                if (IsDroppedWeapon(weapon)) continue;
                 if (GetWeaponBaseName(weapon) != weaponBase) continue;
 
                 ApplySubclass(weapon, steamId, weaponBase, target, target == weaponBase ? "Restore" : "Default");
@@ -339,7 +474,6 @@ public static class Weapons
 
     /// <summary>
     /// 武器实体名 -> 配置里使用的基准名。
-    /// 注意：**不读 ItemDefinitionIndex**，因此不区分共享实体名的武器：
     /// P2000/USP-S 在实体层都是 weapon_hkp2000，M4A4 是 weapon_m4a1，M4A1-S 是 weapon_m4a1_silencer。
     /// </summary>
     public static string? GetWeaponBaseName(CBasePlayerWeapon? weapon)
@@ -351,10 +485,7 @@ public static class Weapons
             var designerName = weapon.DesignerName;
             if (string.IsNullOrWhiteSpace(designerName)) return null;
 
-            // 所有刀在实体层都是 weapon_knife（含 bayonet/karambit/butterfly/...）
-            if (designerName.Contains("knife", StringComparison.OrdinalIgnoreCase)) return "weapon_knife";
-
-            return designerName;
+            return Utils.NormalizeWeaponBase(designerName);
         }
         catch (Exception ex)
         {
@@ -497,32 +628,56 @@ public static class Weapons
                 }
             }
 
+            if (!force && PendingApplies.Contains(key))
+            {
+                Utils.Debug($"[{origin}] {weaponBase} 正在等待上一次子类切换落地，跳过重复发送");
+                return false;
+            }
+
             var before = TryGetSubclassToken(weapon);
             var beforeMax = TryGetMaxClip1(weapon); // 切换前的 VData 弹匣上限（用于"只在上限真提高时补"）
 
             weapon.AcceptInput("ChangeSubclass", weapon, weapon, subclass);
 
             var after = TryGetSubclassToken(weapon);
-            Applied[key] = new AppliedEntry(subclass, after);
 
             var effective = before.HasValue && after.HasValue && before.Value != after.Value;
+
+            // ChangeSubclass 是异步的。没有观察到 token 变化时不能缓存为已应用，
+            // 否则后续出生/装备复核会因旧 token 与缓存一致而跳过重试。
+            if (effective)
+                Applied[key] = new AppliedEntry(subclass, after);
+            else if (!force && before.HasValue)
+            {
+                PendingApplies.Add(key);
+                WaitForToken(weapon, weapon.Handle, resetFrom: null, timeoutSeconds: 1.5f, then: () =>
+                {
+                    try
+                    {
+                        PendingApplies.Remove(key);
+                        if (weapon == null || !weapon.IsValid) return;
+
+                        var settled = TryGetSubclassToken(weapon);
+                        if (settled.HasValue && settled.Value != before.Value)
+                        {
+                            Applied[key] = new AppliedEntry(subclass, settled);
+                            TryRefillClip(weapon, weaponBase, subclass, beforeMax, origin + "Async");
+                            Utils.Debug($"[{origin}] {weaponBase} 异步切换已落地，token {before} -> {settled}");
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        PendingApplies.Remove(key);
+                        Utils.LogError($"[{origin}] 异步确认子类失败 {ex.GetType().Name}: {ex.Message}");
+                    }
+                }, expectDifferentFrom: before);
+            }
 
             if (Plugin.Instance.DebugEnabled || !effective)
             {
                 Utils.Log($"[{origin}] {weaponBase} 应用子类 {subclass}：" +
                           $"subclassToken {before?.ToString() ?? "?"} -> {after?.ToString() ?? "?"}" +
-                          (effective ? "" : "（token 未变化，引擎可能未应用该子类）"));
-            }
-
-            if (!effective && before.HasValue && after.HasValue)
-            {
-                // 记录下来但不再重复尝试（避免刷屏/死循环）
-                Utils.LogError(origin == "Default"
-                    ? $"[Default] 默认子类 {subclass} 未生效（{weaponBase}，token 未变化）。" +
-                      "常见原因：资源包 vdata 还没有该子类条目（AcceptInput 静默无效），" +
-                      "或子类名拼写不对。等 vdata 加入后重启地图/服务器再验证。"
-                    : $"[{origin}] 子类 {subclass} 未生效（{weaponBase}）。" +
-                      "若模型/数值都没变，属引擎或资源包问题，与本插件无关。");
+                          (effective ? "" : "（暂未观察到 token 变化）"));
             }
 
             // 子类真的生效了才刷新弹匣（v2.0.2：购买时按旧 VData 填的 5 发，

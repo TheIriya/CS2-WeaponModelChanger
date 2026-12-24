@@ -96,4 +96,27 @@ public static class Players
 
         return result;
     }
+
+    /// <summary>拿到玩家当前手持的武器。</summary>
+    public static CBasePlayerWeapon? GetActiveWeapon(CCSPlayerController? player)
+    {
+        try
+        {
+            if (player == null || !player.IsValid) return null;
+
+            var pawn = player.PlayerPawn?.Value;
+            if (pawn == null || !pawn.IsValid) return null;
+
+            var weaponServices = pawn.WeaponServices;
+            if (weaponServices == null) return null;
+
+            var weapon = weaponServices.ActiveWeapon?.Value;
+            return weapon != null && weapon.IsValid ? weapon : null;
+        }
+        catch (Exception ex)
+        {
+            Utils.LogError($"[Players] 读取当前武器失败 {ex.GetType().Name}: {ex.Message}");
+            return null;
+        }
+    }
 }

@@ -145,11 +145,15 @@ public static class Database
             {
                 if (reader.IsDBNull(0) || reader.IsDBNull(1)) continue;
 
-                var weaponId = reader.GetString(0);
+                var storedWeaponId = reader.GetString(0);
+                var weaponId = Utils.NormalizeWeaponBase(storedWeaponId);
                 var skinId = reader.GetString(1);
                 if (string.IsNullOrWhiteSpace(weaponId) || string.IsNullOrWhiteSpace(skinId)) continue;
 
-                skins[weaponId] = skinId;
+                // 旧版本可能保存过 weapon_knife_karambit 这类别名。
+                // 已经是规范键时优先使用规范键，避免旧记录覆盖新选择。
+                if (!skins.ContainsKey(weaponId) || string.Equals(storedWeaponId, weaponId, StringComparison.Ordinal))
+                    skins[weaponId] = skinId;
             }
 
             PlayerSkinCache[steamId] = skins;
@@ -167,6 +171,8 @@ public static class Database
 
         try
         {
+            weaponId = Utils.NormalizeWeaponBase(weaponId);
+
             using (var connection = new SqliteConnection(ConnectionString))
             {
                 connection.Open();
@@ -202,6 +208,8 @@ public static class Database
 
         try
         {
+            weaponId = Utils.NormalizeWeaponBase(weaponId);
+
             using (var connection = new SqliteConnection(ConnectionString))
             {
                 connection.Open();

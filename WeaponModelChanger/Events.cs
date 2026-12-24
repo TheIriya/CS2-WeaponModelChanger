@@ -1,5 +1,6 @@
 using CounterStrikeSharp.API;
 using CounterStrikeSharp.API.Core;
+using CounterStrikeSharp.API.Modules.Commands;
 using CounterStrikeSharp.API.Modules.Utils;
 
 public static class Events
@@ -10,6 +11,10 @@ public static class Events
     {
         try
         {
+            Instance.AddCommandListener("drop", OnDropCommand, HookMode.Pre);
+            Instance.AddCommandListener("give", OnGiveCommand, HookMode.Post);
+            Instance.AddCommandListener("css_give", OnGiveCommand, HookMode.Post);
+            Instance.AddCommandListener("sm_give", OnGiveCommand, HookMode.Post);
             Instance.RegisterEventHandler<EventPlayerSpawn>(OnPlayerSpawn);
             Instance.RegisterEventHandler<EventItemPickup>(OnItemPickup);
             Instance.RegisterEventHandler<EventItemEquip>(OnItemEquip);
@@ -29,6 +34,10 @@ public static class Events
     {
         try
         {
+            Instance.RemoveCommandListener("drop", OnDropCommand, HookMode.Pre);
+            Instance.RemoveCommandListener("give", OnGiveCommand, HookMode.Post);
+            Instance.RemoveCommandListener("css_give", OnGiveCommand, HookMode.Post);
+            Instance.RemoveCommandListener("sm_give", OnGiveCommand, HookMode.Post);
             Instance.DeregisterEventHandler<EventPlayerSpawn>(OnPlayerSpawn);
             Instance.DeregisterEventHandler<EventItemPickup>(OnItemPickup);
             Instance.DeregisterEventHandler<EventItemEquip>(OnItemEquip);
@@ -41,6 +50,51 @@ public static class Events
         {
             Utils.LogError($"[Events] 注销失败 {ex.GetType().Name}: {ex.Message}");
         }
+    }
+
+    private static HookResult OnDropCommand(CCSPlayerController? player, CommandInfo command)
+    {
+        try
+        {
+            if (Players.IsHuman(player))
+                Weapons.MarkActiveWeaponDropped(player);
+        }
+        catch (Exception ex)
+        {
+            Utils.LogError($"[Events] 标记丢弃武器异常 {ex.GetType().Name}: {ex.Message}");
+        }
+
+        return HookResult.Continue;
+    }
+
+    private static HookResult OnGiveCommand(CCSPlayerController? player, CommandInfo command)
+    {
+        try
+        {
+            // GiveNamedItem 之后不一定立即触发 item_pickup。对发起者和当前在线玩家
+            // 做短时间复核，覆盖管理员给自己或给目标玩家发枪的两种情况。
+            if (Players.IsHuman(player))
+            {
+                Weapons.ScheduleApply(player, 0.2f);
+                Weapons.ScheduleApply(player, 0.8f);
+                Weapons.ScheduleApply(player, 1.6f);
+                return HookResult.Continue;
+            }
+
+            foreach (var target in Utilities.GetPlayers())
+            {
+                if (!Players.IsHuman(target)) continue;
+                Weapons.ScheduleApply(target, 0.2f);
+                Weapons.ScheduleApply(target, 0.8f);
+                Weapons.ScheduleApply(target, 1.6f);
+            }
+        }
+        catch (Exception ex)
+        {
+            Utils.LogError($"[Events] 发枪后复核异常 {ex.GetType().Name}: {ex.Message}");
+        }
+
+        return HookResult.Continue;
     }
 
     private static void OnMapStart(string mapName)
@@ -119,19 +173,22 @@ public static class Events
             var steamId = controller.SteamID;
             Database.LoadPlayerSkins(steamId);
 
-            // 1 秒内多次尝试，覆盖"武器还没到手"的时间差；
-            // v2.0.3 追加 3.0s：重进游戏时客户端挂载 addon 较慢，早几帧应用可能不显示，
-            // 多一次复核能显著减少"要等下一回合才正常"的情况（有 token 比对兜底，不会重复改）。
+            // 本次地图首次出生时先让第一人称刀模型完成初始化，再应用刀皮肤。
+            Weapons.DeferInitialKnifeApply(controller, 5.0f);
+
+            // 多次尝试覆盖"武器还没到手"或 ChangeSubclass 尚未落地的时间差。
             Weapons.ScheduleApply(controller, 0.5f);
             Weapons.ScheduleApply(controller, 1.5f);
             Weapons.ScheduleApply(controller, 3.0f);
+            Weapons.ScheduleApply(controller, 5.0f);
 
             // v2.0.3：进服后强制刷新一次子类（制造真实的子类变更事件，让客户端重新解析模型）。
             // 修复"退出重进后皮肤/匕首模型不加载，死后下一回合才恢复"。
             if (Plugin.Instance.Config.ForceModelRefresh)
             {
                 var delay = Plugin.Instance.Config.ForceRefreshDelay;
-                if (delay < 0.1f) delay = 0.1f;
+                // 让首次刀皮肤应用完成，再执行一次连接级强制刷新。
+                if (delay < 8.0f) delay = 8.0f;
 
                 Plugin.Instance.AddTimer(delay, () =>
                 {
@@ -163,19 +220,10 @@ public static class Events
             var player = @event.Userid;
             if (!Players.IsHuman(player)) return HookResult.Continue;
 
-            var steamId = player!.SteamID;
-            Plugin.Instance.AddTimer(0.1f, () =>
-            {
-                try
-                {
-                    var target = Players.FromSteamId(steamId);
-                    if (target != null) Weapons.ApplyAllWeapons(target);
-                }
-                catch (Exception ex)
-                {
-                    Utils.LogError($"[Events] 拾取后应用异常 {ex.GetType().Name}: {ex.Message}");
-                }
-            });
+            Weapons.ScheduleApply(player, 0.1f);
+            Weapons.ScheduleApply(player, 0.5f);
+            Weapons.ScheduleApply(player, 1.0f);
+            Weapons.ScheduleApply(player, 2.0f);
         }
         catch (Exception ex)
         {
@@ -200,19 +248,11 @@ public static class Events
             var player = @event.Userid;
             if (!Players.IsHuman(player)) return HookResult.Continue;
 
-            var steamId = player!.SteamID;
-            Plugin.Instance.AddTimer(0.1f, () =>
-            {
-                try
-                {
-                    var target = Players.FromSteamId(steamId);
-                    if (target != null) Weapons.ApplyAllWeapons(target);
-                }
-                catch (Exception ex)
-                {
-                    Utils.LogError($"[Events] 换武器后复核异常 {ex.GetType().Name}: {ex.Message}");
-                }
-            });
+            // GiveNamedItem/换武器后实体和 VData 可能还没初始化完成，分三次复核。
+            Weapons.ScheduleApply(player, 0.1f);
+            Weapons.ScheduleApply(player, 0.5f);
+            Weapons.ScheduleApply(player, 1.0f);
+            Weapons.ScheduleApply(player, 2.0f);
         }
         catch (Exception ex)
         {
@@ -235,6 +275,7 @@ public static class Events
                     {
                         if (!Players.IsHuman(player)) continue;
                         Weapons.ScheduleApply(player, 0.75f);
+                        Weapons.ScheduleApply(player, 2.0f);
                     }
                 }
                 catch (Exception ex)

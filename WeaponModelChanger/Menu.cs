@@ -1,5 +1,6 @@
 using CounterStrikeSharp.API.Core;
 using CS2MenuManager.API.Class;
+using CS2MenuManager.API.Enum;
 using CS2MenuManager.API.Interface;
 using CS2MenuManager.API.Menu;
 
@@ -126,16 +127,14 @@ public static class Menu
             var menu = CreateMenu($"{Utils.GetWeaponDisplayName(weaponBase)} 皮肤");
             ConfigureWasdMenu(menu);
 
-            Database.PlayerSkinCache.TryGetValue(player.SteamID, out var skins);
-            var currentSkin = skins != null && skins.TryGetValue(weaponBase, out var skin) ? skin : null;
-
             // 必须闭包捕获新变量，避免循环变量共享
             var localWeaponBase = weaponBase;
             var display = Utils.GetWeaponDisplayName(weaponBase);
+            var choices = new List<(ItemOption Option, string Title, string? Subclass)>();
 
             // 1) 还原选项（二级显示格式：中文武器名 - 条目名）
             var defaultTitle = $"{display} - 默认模型";
-            menu.AddItem(currentSkin == null ? $"{defaultTitle}（当前）" : defaultTitle, (p, _) =>
+            var defaultOption = menu.AddItem(defaultTitle, (p, _) =>
             {
                 try
                 {
@@ -149,12 +148,15 @@ public static class Menu
                     Print(controller, restored == null
                         ? $"已还原 {display} 的默认模型"
                         : $"已还原 {display} 的默认模型（默认子类 {restored}）");
+                    UpdateSubMenuChoices(controller, localWeaponBase, choices);
                 }
                 catch (Exception ex)
                 {
                     Utils.LogError($"[Menu] 还原异常 {ex.GetType().Name}: {ex.Message}");
                 }
             });
+            defaultOption.PostSelectAction = PostSelectAction.Nothing;
+            choices.Add((defaultOption, defaultTitle, null));
 
             // 2) 皮肤选项（皮肤名保留原文，如 glock_doro [007]）
             foreach (var item in items)
@@ -164,12 +166,9 @@ public static class Menu
 
                 var localSpec = spec.Value;
                 var localItem = item;
-                var isCurrent = currentSkin != null &&
-                                string.Equals(currentSkin, localSpec.Subclass, StringComparison.Ordinal);
+                var title = $"{display} - {localItem.Name}";
 
-                var title = $"{display} - {localItem.Name}{(isCurrent ? "（当前）" : "")}";
-
-                menu.AddItem(title, (p, _) =>
+                var option = menu.AddItem(title, (p, _) =>
                 {
                     try
                     {
@@ -184,19 +183,53 @@ public static class Menu
                         Weapons.ApplyToHeldWeapon(controller, localSpec.WeaponBase, localSpec.Subclass);
 
                         Print(p, $"已选择 {localItem.Name}（{display}）");
+                        UpdateSubMenuChoices(controller, localWeaponBase, choices);
                     }
                     catch (Exception ex)
                     {
                         Utils.LogError($"[Menu] 选择皮肤异常 {ex.GetType().Name}: {ex.Message}");
                     }
                 });
+                option.PostSelectAction = PostSelectAction.Nothing;
+                choices.Add((option, title, localSpec.Subclass));
             }
 
+            UpdateSubMenuChoices(player, localWeaponBase, choices);
             menu.Display(player, 0);
         }
         catch (Exception ex)
         {
             Utils.LogError($"[Menu] 打开子菜单异常 {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    private static void UpdateSubMenuChoices(
+        CCSPlayerController player,
+        string weaponBase,
+        List<(ItemOption Option, string Title, string? Subclass)> choices)
+    {
+        try
+        {
+            Database.LoadPlayerSkins(player.SteamID);
+            Database.PlayerSkinCache.TryGetValue(player.SteamID, out var skins);
+            var current = skins != null && skins.TryGetValue(weaponBase, out var skin)
+                ? skin
+                : null;
+
+            foreach (var choice in choices)
+            {
+                var selected = choice.Subclass == null
+                    ? string.IsNullOrWhiteSpace(current)
+                    : string.Equals(choice.Subclass, current, StringComparison.Ordinal);
+
+                choice.Option.Text = selected
+                    ? $"{choice.Title}（当前）"
+                    : choice.Title;
+            }
+        }
+        catch (Exception ex)
+        {
+            Utils.LogError($"[Menu] 更新当前皮肤标记异常 {ex.GetType().Name}: {ex.Message}");
         }
     }
 
